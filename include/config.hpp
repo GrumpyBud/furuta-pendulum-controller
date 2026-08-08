@@ -136,7 +136,8 @@ constexpr float kTuningStartRateRadS = 1.0F;
 // and 25 Hz velocity filter. The next guarded validation window is 20 s.
 constexpr uint32_t kTuningMaximumRunMs = 20000;
 constexpr uint32_t kSwingTuningMaximumRunMs = 20000;
-// The focused browser sends this only while Space is physically held.
+// The focused browser sends this while its Space-toggle is on. Loss of focus,
+// page visibility, USB connection, or toggle-off still stops within this time.
 constexpr uint32_t kBrowserDeadmanTimeoutMs = 450;
 
 // Mechanism characterization. The 0.159 kg measured lump includes the rod,
@@ -205,6 +206,19 @@ constexpr uint32_t kSwingStartupKickPhaseMs = 180;
 // pumping and the user-configured centering/damping terms remain available.
 constexpr float kSwingTravelGuardStartRad = 0.65F;
 constexpr float kSwingTravelGuardFullRad = 1.10F;
+// The hardware trials showed arm-rate peaks can arise while the energy term is
+// still accelerating the arm near hanging. Fade only that accelerating energy
+// component over this range; retain damping, centring, and braking energy.
+// Hardware telemetry can jump more than 1 rad/s between 100 Hz records. Keep
+// the regulator safely below the 7.5 rad/s external stop by fading any
+// arm-accelerating energy torque from 4.5 to 5.5 rad/s at the 200 Hz firmware
+// rate. Braking energy, centring, and ordinary damping remain available.
+constexpr float kSwingArmSpeedGuardStartRadS = 4.50F;
+constexpr float kSwingArmSpeedGuardFullRadS = 5.50F;
+// Above the fade-in speed, command strong velocity braking. At 5.5 rad/s this
+// reaches the swing torque clamp, giving a control-loop limiter rather than a
+// delayed telemetry-only response.
+constexpr float kSwingArmSpeedBrakeGainNmPerRadS = 0.500F;
 // While moving toward upright, request a small negative energy reserve that is
 // proportional to speed. This starts braking early when fast but fades toward
 // zero as the pendulum enters the catchable region.
@@ -224,6 +238,21 @@ constexpr float kSwingCenterVelocityGain = 0.167F;
 constexpr float kSwingCenterVelocityIntegratorGain = 0.333F;
 constexpr float kSwingCenterTorqueLimitNm = 0.300F;
 constexpr uint32_t kSwingCenterWatchdogFeedPeriodMs = 20;
+// Alternate swing-up experiment: a bounded resonant torque drive rather than
+// the state-energy law. It keeps the same arm speed brake and torque clamp.
+constexpr float kPivotSweepTorqueAmplitudeNm = 0.350F;
+constexpr float kPivotSweepArmDampingNmPerRadS = 0.015F;
+constexpr float kPivotSweepArmCenteringNmPerRad = 0.040F;
+// The observed partial swings are well outside the small-angle regime, where
+// the measured 0.733 s period lengthens. Start the resonant test at 0.85 s
+// rather than driving progressively out of phase at larger amplitude.
+constexpr float kPivotSweepPeriodS = 0.850F;
+// Ease into the resonant waveform from a fully settled hanging start. This
+// removes the instantaneous phase-dependent torque step without changing the
+// established steady-state excitation.
+constexpr float kPivotSweepRampS = 0.750F;
+constexpr float kPivotSweepApproachFullDriveAngleRad = 0.800F;
+constexpr float kPivotSweepApproachDampingNmPerRadS = 0.160F;
 constexpr float kSwingCenterAngleToleranceRad = 0.020F;
 constexpr float kSwingCenterRateToleranceRadS = 0.050F;
 constexpr uint32_t kSwingCenterTimeoutMs = 12000;
@@ -240,9 +269,18 @@ constexpr float kSwingSettleVelocityFilterHz = 3.0F;
 constexpr float kSwingSettleArmVelocityFilterHz = 5.0F;
 constexpr uint32_t kSwingSettleHoldMs = 2500;
 constexpr uint32_t kSwingSettleTimeoutMs = 20000;
-constexpr float kCatchAngleRad = 0.14F;
+// A logged miss passed 0.383 rad from upright with only 0.83 rad/s pendulum
+// and 0.89 rad/s arm speed—well inside the rate gates. Catch inside 0.40 rad,
+// which remains below the 0.45 rad drop boundary, so balance can use such
+// calm near-upright passes instead of allowing another accelerating sweep.
+constexpr float kCatchAngleRad = 0.40F;
 constexpr float kDropAngleRad = 0.45F;
-constexpr float kCatchPendulumVelocityRadS = 1.5F;
+// A pendulum necessarily carries roughly 4--5 rad/s through its first useful
+// upright crossing.  The arm-rate gate below still requires a calm base, so a
+// 5.5 rad/s pendulum window permits the balance controller to dissipate that
+// energy instead of letting the resonant sweep build arm speed on later passes.
+constexpr float kCatchPendulumVelocityRadS = 5.5F;
+constexpr float kCatchArmVelocityRadS = 1.5F;
 
 // Discrete LQR at 200 Hz for x=[arm, pendulum, arm_rate, pendulum_rate], with
 // positive pendulum chosen so a positive arm acceleration initially produces a
@@ -308,11 +346,30 @@ static_assert(kSwingTravelGuardStartRad > 0.0F &&
                   kSwingTravelGuardFullRad > kSwingTravelGuardStartRad &&
                   kSwingTravelGuardFullRad < kArmAngleLimitRad,
               "swing travel guard must stay inside the arm travel limit");
+static_assert(kSwingArmSpeedGuardStartRadS > 0.0F &&
+                  kSwingArmSpeedGuardFullRadS >
+                      kSwingArmSpeedGuardStartRadS &&
+                  kSwingArmSpeedGuardFullRadS < kArmVelocityLimitRadS,
+              "arm-speed energy guard must precede the arm overspeed limit");
+static_assert(kSwingArmSpeedBrakeGainNmPerRadS > 0.0F,
+              "arm-speed brake gain must be positive");
 static_assert(kSwingTorqueSlewNmPerSecond > kTorqueSlewNmPerSecond,
               "swing braking must reverse faster than balance torque");
 static_assert(kSwingCenterVelocityLimitTurnsS * furuta::kTwoPi <
                   kArmVelocityLimitRadS,
               "automatic centering speed must remain below arm overspeed");
+static_assert(kPivotSweepTorqueAmplitudeNm > 0.0F &&
+                  kPivotSweepTorqueAmplitudeNm <= kSwingTuningTorqueLimitNm &&
+                  kPivotSweepArmDampingNmPerRadS >= 0.0F &&
+                  kPivotSweepArmCenteringNmPerRad >= 0.0F,
+              "pivot sweep torque terms must remain within guarded bounds");
+static_assert(kPivotSweepApproachFullDriveAngleRad > kCatchAngleRad &&
+                  kPivotSweepApproachDampingNmPerRadS >= 0.0F,
+              "pivot-sweep catch taper must be valid");
+static_assert(kPivotSweepPeriodS > 0.0F,
+              "pivot sweep period must be valid");
+static_assert(kPivotSweepRampS > 0.0F,
+              "pivot sweep ramp must be positive");
 static_assert(kSwingCenterWatchdogFeedPeriodMs < 50U,
               "position hold must feed the 50 ms ODrive watchdog");
 static_assert(kODriveHealthRetryMs < kODriveHealthPollMs &&

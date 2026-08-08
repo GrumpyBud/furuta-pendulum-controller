@@ -114,6 +114,13 @@ python3 web/serve.py
 
 Open [http://localhost:8765](http://localhost:8765) in a current desktop Chrome or Edge browser, then click **Connect Teensy** and choose its USB serial port. Web Serial requires the first connection to come from a user click. The server binds only to `127.0.0.1`, has no Python package dependencies, and the page loads no cloud resources. Use `?demo=1` to preview without hardware.
 
+For supervised gain iteration without a browser CSV download, use the
+dependency-free [`tools/swing_tuner.py`](tools/SWING_TUNER.md) command-line
+tool. It can capture direct telemetry, apply one bounded runtime swing setting,
+run one guarded trial, and summarize the result. Its default 6.5 rad/s soft arm
+speed abort adds margin below the firmware's 9.42 rad/s arm-overspeed fault.
+The browser and CLI cannot own the USB serial port at the same time.
+
 Keep the control page focused and continuously hold **Space** whenever motor motion is intended. On **Tune**, an upright/motionless pendulum starts the low-torque balance trial automatically. On **Run**, release the mechanism with the pendulum generally down and the arm already stopped. The guarded sequence starts automatically, uses ODrive filtered-position control to return the arm to saved center, and holds that target until every strict settling condition remains true for 2.5 continuous seconds. It then verifies the switch back to torque mode before beginning swing-up. No mouse click or manual arm centering is required. Releasing Space, changing tabs, minimizing the window, disconnecting, or crashing the page stops the browser dead-man messages. The Teensy independently rejects stale messages after 450 ms, and the ODrive watchdog is the shorter motor-command fallback once armed.
 
 The Spacebar control is intentionally ignored while typing in a form field. Click outside a gain input before holding Space. A browser key is not a safety-rated E-stop and cannot protect against a frozen operating system, USB stack, ODrive fault, or power-stage fault.

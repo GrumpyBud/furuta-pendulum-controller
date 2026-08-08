@@ -249,10 +249,65 @@ void test_swing_travel_guard_blocks_only_outward_energy_torque() {
       1.0e-6F, 1.0F, furuta::outwardSwingScale(0.4F, 0.4F, 0.65F, 1.1F));
 }
 
+void test_arm_speed_guard_blocks_only_accelerating_energy_torque() {
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, 1.0F,
+      furuta::armSpeedEnergyScale(-6.0F, 0.4F, 4.5F, 6.0F));
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, 0.0F,
+      furuta::armSpeedEnergyScale(6.0F, 0.4F, 4.5F, 6.0F));
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, 0.5F,
+      furuta::armSpeedEnergyScale(-5.25F, -0.4F, 4.5F, 6.0F));
+}
+
+void test_arm_speed_brake_opposes_only_excess_velocity() {
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, 0.0F,
+      furuta::armSpeedBrakeTorque(4.5F, 5.0F, 0.18F));
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, -0.36F,
+      furuta::armSpeedBrakeTorque(7.0F, 5.0F, 0.18F));
+  TEST_ASSERT_FLOAT_WITHIN(
+      1.0e-6F, 0.36F,
+      furuta::armSpeedBrakeTorque(-7.0F, 5.0F, 0.18F));
+}
+
+void test_resonant_pivot_target_starts_bounded_and_reverses_half_cycle() {
+  const float amplitude = 0.320F;
+  const float period = 0.733F;
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, amplitude,
+                           furuta::resonantPivotTarget(0.0F, amplitude, period));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, -amplitude,
+                           furuta::resonantPivotTarget(0.5F * period, amplitude, period));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, 0.0F,
+                           furuta::resonantPivotTarget(0.25F * period, amplitude, period));
+}
+
+void test_pivot_startup_ramp_starts_at_zero_and_reaches_full_drive() {
+  constexpr float ramp_s = 0.75F;
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-6F, 0.0F,
+                           furuta::clamp(0.0F / ramp_s, 0.0F, 1.0F));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-6F, 0.5F,
+                           furuta::clamp(0.375F / ramp_s, 0.0F, 1.0F));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-6F, 1.0F,
+                           furuta::clamp(1.0F / ramp_s, 0.0F, 1.0F));
+}
+
+void test_upright_approach_scale_tapers_drive_before_catch() {
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, 1.0F,
+      furuta::uprightApproachScale(1.0F, 0.14F, 0.80F));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, 0.0F,
+      furuta::uprightApproachScale(0.14F, 0.14F, 0.80F));
+  TEST_ASSERT_FLOAT_WITHIN(1.0e-5F, 0.5F,
+      furuta::uprightApproachScale(0.47F, 0.14F, 0.80F));
+}
+
 void test_travel_aware_swing_retains_centering_at_guard() {
   const float torque = furuta::travelAwareSwingUpTorque(
       {-1.1F, -furuta::kPi + 0.1F, 0.0F, 1.0F},
-      0.159F, 0.05379F, 0.001141F, 2.0F, 0.03F, 0.18F, 0.65F, 1.1F);
+      0.159F, 0.05379F, 0.001141F, 2.0F, 0.03F, 0.18F, 0.65F, 1.1F,
+      4.5F, 6.0F, 0.18F);
   TEST_ASSERT_TRUE(torque > 0.19F);
 }
 
@@ -348,6 +403,11 @@ int main(int, char**) {
   RUN_TEST(test_swing_energy_law_pumps_in_the_direction_of_motion);
   RUN_TEST(test_swing_approach_energy_reserve_brakes_only_toward_upright);
   RUN_TEST(test_swing_travel_guard_blocks_only_outward_energy_torque);
+  RUN_TEST(test_arm_speed_guard_blocks_only_accelerating_energy_torque);
+  RUN_TEST(test_arm_speed_brake_opposes_only_excess_velocity);
+  RUN_TEST(test_resonant_pivot_target_starts_bounded_and_reverses_half_cycle);
+  RUN_TEST(test_pivot_startup_ramp_starts_at_zero_and_reaches_full_drive);
+  RUN_TEST(test_upright_approach_scale_tapers_drive_before_catch);
   RUN_TEST(test_travel_aware_swing_retains_centering_at_guard);
   RUN_TEST(test_as5048a_command_and_response_parity);
   RUN_TEST(test_as5048a_diagnostics_register_and_flags);

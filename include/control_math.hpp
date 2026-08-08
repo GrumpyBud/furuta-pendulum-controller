@@ -228,11 +228,62 @@ inline float outwardSwingScale(const float arm_angle_rad,
                0.0F, 1.0F);
 }
 
+inline float armSpeedEnergyScale(const float arm_velocity_rad_s,
+                                 const float energy_torque_nm,
+                                 const float guard_start_rad_s,
+                                 const float guard_full_rad_s) {
+  // At high arm speed, retain all energy torque that brakes the arm and fade
+  // only the component that would accelerate it further. Damping and centring
+  // are applied outside this helper and therefore always remain available.
+  if (arm_velocity_rad_s * energy_torque_nm <= 0.0F) return 1.0F;
+  if (!(guard_full_rad_s > guard_start_rad_s)) return 0.0F;
+  return clamp((guard_full_rad_s - std::fabs(arm_velocity_rad_s)) /
+                   (guard_full_rad_s - guard_start_rad_s),
+               0.0F, 1.0F);
+}
+
+inline float armSpeedBrakeTorque(const float arm_velocity_rad_s,
+                                 const float brake_start_rad_s,
+                                 const float brake_gain_nm_per_rad_s) {
+  if (!(brake_start_rad_s >= 0.0F && brake_gain_nm_per_rad_s >= 0.0F)) {
+    return 0.0F;
+  }
+  const float excess = std::fmax(0.0F, std::fabs(arm_velocity_rad_s) -
+                                           brake_start_rad_s);
+  if (excess == 0.0F || arm_velocity_rad_s == 0.0F) return 0.0F;
+  return -std::copysign(excess * brake_gain_nm_per_rad_s,
+                        arm_velocity_rad_s);
+}
+
+inline float resonantPivotTarget(const float elapsed_s,
+                                 const float amplitude_rad,
+                                 const float period_s) {
+  if (!(amplitude_rad >= 0.0F && period_s > 0.0F)) return 0.0F;
+  // Start at one bounded endpoint so the stationary pendulum receives a
+  // definite first excitation.  A continuous sinusoid then drives the pivot
+  // at its measured small-angle period instead of relying on noisy rate-sign
+  // reversals while the pendulum is initially motionless.
+  return amplitude_rad * std::cos(kTwoPi * elapsed_s / period_s);
+}
+
+inline float uprightApproachScale(const float pendulum_angle_rad,
+                                  const float catch_angle_rad,
+                                  const float full_drive_angle_rad) {
+  const float magnitude = std::fabs(pendulum_angle_rad);
+  if (!(full_drive_angle_rad > catch_angle_rad)) return 0.0F;
+  return clamp((magnitude - catch_angle_rad) /
+                   (full_drive_angle_rad - catch_angle_rad),
+               0.0F, 1.0F);
+}
+
 inline float travelAwareSwingUpTorque(
     const State& state, const float mass_kg, const float com_length_m,
     const float inertia_kg_m2, const float energy_gain,
     const float arm_damping, const float arm_centering,
     const float guard_start_rad, const float guard_full_rad,
+    const float arm_speed_guard_start_rad_s,
+    const float arm_speed_guard_full_rad_s,
+    const float arm_speed_brake_gain_nm_per_rad_s,
     const float approach_reserve_j_per_rad_s = 0.0F,
     const float maximum_approach_reserve_j = 0.0F) {
   // Preserve full energy pumping near center and whenever it helps return the
@@ -248,8 +299,17 @@ inline float travelAwareSwingUpTorque(
       energy_torque * outwardSwingScale(
                           state.arm_angle_rad, energy_torque,
                           guard_start_rad, guard_full_rad);
-  return guarded_energy_torque - arm_damping * state.arm_velocity_rad_s -
-         arm_centering * state.arm_angle_rad;
+  const float speed_guarded_energy_torque =
+      guarded_energy_torque * armSpeedEnergyScale(
+                                  state.arm_velocity_rad_s,
+                                  guarded_energy_torque,
+                                  arm_speed_guard_start_rad_s,
+                                  arm_speed_guard_full_rad_s);
+  return speed_guarded_energy_torque - arm_damping * state.arm_velocity_rad_s -
+         arm_centering * state.arm_angle_rad +
+         armSpeedBrakeTorque(state.arm_velocity_rad_s,
+                             arm_speed_guard_start_rad_s,
+                             arm_speed_brake_gain_nm_per_rad_s);
 }
 
 }  // namespace furuta

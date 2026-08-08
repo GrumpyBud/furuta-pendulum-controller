@@ -20,8 +20,8 @@
     DISARMED: "Motor output is disabled.", TEST: "Sensor test only; motor output is disabled.",
     CENTERING: "ODrive filtered-position control is moving toward saved center at up to 0.5 turn/s.",
     SETTLING: "ODrive is holding saved center; all strict settling gates must remain true for 2.5 seconds.",
-    SWING_UP: "Automatic swing-up is active.", BALANCE: "Upright balance control is active.",
-    TUNING: "Low-torque Spacebar dead-man test is active.", FAULT: "A safety check stopped the controller.", OFFLINE: "Connect the Teensy to begin."
+    SWING_UP: "Automatic swing-up is active.", PIVOT_SWEEP: "Resonant pivot swing-up is active.", BALANCE: "Upright balance control is active.",
+    TUNING: "Low-torque Space-toggle test is active.", FAULT: "A safety check stopped the controller.", OFFLINE: "Connect the Teensy to begin."
   };
   const modelGains = [-0.0914, 1.44432, -0.06921, 0.13886];
   const tunedGains = [-0.07000, 1.60000, -0.06920, 0.09000];
@@ -229,7 +229,7 @@
   function render() {
     const sample = state.sample;
     const safeMode = sample && ["DISARMED", "TEST"].includes(sample.mode);
-    const activeMode = sample && ["CENTERING", "SETTLING", "SWING_UP", "BALANCE", "TUNING"].includes(sample.mode);
+    const activeMode = sample && ["CENTERING", "SETTLING", "SWING_UP", "PIVOT_SWEEP", "BALANCE", "TUNING"].includes(sample.mode);
     const ready = checks();
     const readyCount = Object.values(ready).filter(Boolean).length;
     updateCheck("checkConnection", ready.connection, "CONNECT");
@@ -260,18 +260,18 @@
       Math.abs(sample.armRate) < 0.5);
     const allReady = readyCount === 6;
     elements.tuneHoldButton.disabled = !(allReady && safeMode && tuningPositionReady);
-    elements.tuneHint.textContent = !allReady ? "Complete every setup check, including holding Space." : !safeMode ? "Disarm before tuning." : !tuningPositionReady ? "Hold the pendulum nearly upright and motionless." : "Ready—holding Space starts the trial automatically.";
+    elements.tuneHint.textContent = !allReady ? "Complete every setup check, then toggle Space on." : !safeMode ? "Disarm before tuning." : !tuningPositionReady ? "Hold the pendulum nearly upright and motionless." : "Ready—toggle Space on to start the trial automatically.";
     elements.swingTrialButton.disabled = !(allReady && mode === "DISARMED" && sample?.swingTuning && swingStartReady);
-    elements.swingHint.textContent = !allReady ? "Complete every setup check, including holding Space." : mode !== "DISARMED" ? "The guarded sequence is active or must be disarmed before restarting." : !sample?.swingTuning ? "Guarded swing-up tuning is locked in firmware." : !swingStartReady ? "Stop the arm and let the pendulum remain generally downward; automatic centering handles the position." : "Ready—holding Space starts centering, settling, then guarded swing-up automatically.";
+    elements.swingHint.textContent = !allReady ? "Complete every setup check, then toggle Space on." : mode !== "DISARMED" ? "The guarded sequence is active or must be disarmed before restarting." : !sample?.swingTuning ? "Guarded swing-up tuning is locked in firmware." : !swingStartReady ? "Stop the arm and let the pendulum remain generally downward; automatic centering handles the position." : "Ready—toggle Space on to center, settle, swing, and then balance automatically.";
     elements.armButton.disabled = !(allReady && mode === "DISARMED" && sample.automatic);
     elements.disarmButton.disabled = !(state.connected && sample && (activeMode || mode === "FAULT" || mode === "TEST"));
 
     elements.readinessRing.textContent = `${readyCount}/6`;
     elements.readinessTitle.textContent = allReady && sample?.swingTuning ? "Guarded trial ready" : allReady && sample?.automatic ? "Ready to arm" : allReady ? "Swing-up locked" : "Not ready";
-    elements.readinessText.textContent = allReady && sample?.swingTuning ? "Low-torque swing-up commissioning is enabled; full automatic motion remains locked." : allReady && sample?.automatic ? "Hardware checks pass and automatic swing-up is deliberately enabled." : allReady ? "Swing-up remains locked in firmware." : "Complete the setup checklist and hold Space.";
+    elements.readinessText.textContent = allReady && sample?.swingTuning ? "Guarded pivot swing-up commissioning is enabled; use the focused Space toggle to run it." : allReady && sample?.automatic ? "Hardware checks pass and automatic swing-up is deliberately enabled." : allReady ? "Swing-up remains locked in firmware." : "Complete the setup checklist, then toggle Space on.";
     elements.spaceStatus.classList.toggle("holding", spaceControlIsActive());
-    elements.spaceStatus.querySelector("strong").textContent = spaceControlIsActive() ? "SPACE HELD" : "HOLD SPACE";
-    elements.spaceStatus.querySelector("small").textContent = spaceControlIsActive() ? "Release to stop motor output" : "Focused-tab dead-man control";
+    elements.spaceStatus.querySelector("strong").textContent = spaceControlIsActive() ? "SPACE TOGGLE ON" : "SPACE TOGGLE OFF";
+    elements.spaceStatus.querySelector("small").textContent = spaceControlIsActive() ? "Press Space again to stop motor output" : "Focused-tab motor-control toggle";
     elements.globalAlert.classList.toggle("hidden", mode !== "FAULT");
     if (mode === "FAULT") {
       const zeroInstruction = sample.zero
@@ -376,8 +376,13 @@
   function beginSpaceDeadman(event) {
     if (event.code !== "Space" || isTextEntry(event.target)) return;
     event.preventDefault();
-    if (event.repeat || state.spaceHeld) return;
+    if (event.repeat) return;
     if (!state.connected) { toast("Connect the Teensy before using the Space control"); return; }
+    if (state.spaceHeld) {
+      releaseSpaceDeadman(false);
+      toast("Space toggle off—motor output stopped");
+      return;
+    }
     state.spaceHeld = true;
     state.tuneStartSentForHold = false;
     state.swingStartSentForHold = false;
@@ -387,6 +392,7 @@
       if (spaceControlIsActive()) send("deadman_hold");
       else releaseSpaceDeadman(false);
     }, 150);
+    toast("Space toggle on—focused tab is sending motor keepalives");
     render();
   }
 
@@ -444,8 +450,8 @@
       state.swingStartSentForHold = false;
       return;
     }
-    if (automatic) toast("Hanging start detected—starting guarded swing-up");
-    if (!(await send("swing_start CONFIRM"))) {
+    if (automatic) toast("Hanging start detected—starting guarded pivot swing-up");
+    if (!(await send("pivot_start CONFIRM"))) {
       state.swingStartSentForHold = false;
     }
   }
@@ -503,11 +509,6 @@
   elements.downloadButton.addEventListener("click", downloadCsv);
   elements.clearLogButton.addEventListener("click", () => { elements.eventLog.replaceChildren(); state.events = []; state.telemetryRows = []; });
   document.addEventListener("keydown", beginSpaceDeadman);
-  document.addEventListener("keyup", (event) => {
-    if (event.code !== "Space") return;
-    if (state.spaceHeld) event.preventDefault();
-    releaseSpaceDeadman(false);
-  });
   window.addEventListener("resize", drawChart);
   window.addEventListener("blur", () => releaseSpaceDeadman(false));
   document.addEventListener("visibilitychange", () => { if (document.hidden) releaseSpaceDeadman(false); });

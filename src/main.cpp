@@ -19,6 +19,7 @@ enum class Mode : uint8_t {
   kSwingCentering,
   kSwingSettling,
   kSwingUp,
+  kPivotSweep,
   kBalance,
   kTuning,
   kFault,
@@ -324,6 +325,8 @@ bool odrive_online = false;
 bool encoder_healthy = false;
 bool browser_deadman_held = false;
 bool guarded_swing_trial = false;
+bool pivot_sweep_requested = false;
+bool centering_only_requested = false;
 char fault_reason[112]{};
 char odrive_arm_failure[112]{};
 char command_buffer[128]{};
@@ -334,7 +337,8 @@ bool switchODriveToTorqueControl();
 
 bool isActive() {
   return mode == Mode::kSwingCentering || mode == Mode::kSwingSettling ||
-         mode == Mode::kSwingUp || mode == Mode::kBalance ||
+         mode == Mode::kSwingUp || mode == Mode::kPivotSweep ||
+         mode == Mode::kBalance ||
          mode == Mode::kTuning;
 }
 
@@ -355,6 +359,7 @@ const char* modeName() {
     case Mode::kSwingCentering: return "CENTERING";
     case Mode::kSwingSettling: return "SETTLING";
     case Mode::kSwingUp: return "SWING_UP";
+    case Mode::kPivotSweep: return "PIVOT_SWEEP";
     case Mode::kBalance: return "BALANCE";
     case Mode::kTuning: return "TUNING";
     case Mode::kFault: return "FAULT";
@@ -391,6 +396,8 @@ void enterFault(
   requestIdle();
   mode = Mode::kFault;
   guarded_swing_trial = false;
+  pivot_sweep_requested = false;
+  centering_only_requested = false;
   const bool invalidated_zero =
       zero_valid &&
       reference_policy == FaultReferencePolicy::kInvalidate;
@@ -444,9 +451,11 @@ bool sampleEncoder(const float dt_s, const uint32_t sample_us) {
     // Do not advance the accepted angle or timestamp. The next valid sample
     // will calculate velocity across the complete elapsed interval instead of
     // treating recovery from this outlier as a second enormous velocity spike.
-    // This is not an SPI/parity read failure. Ignore one isolated outlier, but
-    // classify sustained physically excessive motion as overspeed so it does
-    // not masquerade as encoder loss or unnecessarily invalidate saved zero.
+    // These are plausibility rejections, not validated velocity measurements:
+    // at balance they were producing false "pendulum overspeed" stops from
+    // consecutive bad frames. Sustained SPI loss still uses the independent
+    // read-error gate, while accepted samples still use the filtered physical
+    // speed limit in stateIsHealthy.
     consecutive_encoder_errors = 0U;
     ++consecutive_pendulum_step_outliers;
     raw_pendulum_overspeed =
@@ -524,7 +533,8 @@ bool stateIsHealthy(const uint32_t now_us) {
   } else if (std::fabs(state.arm_velocity_rad_s) >
              config::kArmVelocityLimitRadS) {
     enterFault("arm overspeed");
-  } else if (furuta::pendulumVelocityGateEnabled(mode == Mode::kSwingUp) &&
+  } else if (furuta::pendulumVelocityGateEnabled(
+                 mode == Mode::kSwingUp || mode == Mode::kPivotSweep) &&
              std::fabs(state.pendulum_velocity_rad_s) >
              config::kPendulumVelocityLimitRadS) {
     enterFault("pendulum overspeed");
@@ -533,6 +543,14 @@ bool stateIsHealthy(const uint32_t now_us) {
 }
 
 void refreshDiagnostics(const uint32_t now_ms) {
+  // The AS5048A diagnostic register is useful while stationary, but it is not
+  // part of the real-time angle path.  At high pendulum speed its extra
+  // command/response pair can transiently report OCF-not-ready (and disturb
+  // the next pipelined read) despite valid angle samples.  Keep the last
+  // verified magnetic health during active motion; sustained angle transfer
+  // loss, implausible motion, and all mechanical limits are still handled in
+  // sampleEncoder/stateIsHealthy on every control tick.
+  if (isActive()) return;
   if (now_ms - last_diagnostics_ms < config::kEncoderDiagnosticsPeriodMs) {
     return;
   }
@@ -540,7 +558,11 @@ void refreshDiagnostics(const uint32_t now_ms) {
   if (encoder.readDiagnostics(encoder_diagnostics)) {
     encoder_healthy = encoder_diagnostics.healthy();
   } else {
-    encoder_healthy = false;
+    // A diagnostic register transfer shares the same SPI bus as the angle
+    // sample. Do not turn one transient diagnostic-frame failure into an
+    // immediate motion fault when the current angle sample is valid. The
+    // consecutive angle-read gate below still stops on sustained SPI loss;
+    // a successfully decoded magnetic diagnostic fault still stops at once.
     ++consecutive_encoder_errors;
   }
 }
@@ -645,9 +667,7 @@ void runControlTick() {
   }
   last_state_sample_us = sample_us;
   if (!sampleEncoder(dt_s, sample_us)) {
-    if (isActive() && raw_pendulum_overspeed) {
-      enterFault("pendulum overspeed");
-    } else if (isActive() && consecutive_encoder_errors >=
+    if (isActive() && consecutive_encoder_errors >=
                           config::kMaximumConsecutiveEncoderErrors) {
       enterFault("AS5048A repeated read errors",
                  FaultReferencePolicy::kInvalidate);
@@ -721,6 +741,29 @@ void runControlTick() {
       swing_settle_ready_ms = now_ms;
     } else if (now_ms - swing_settle_ready_ms >=
                config::kSwingSettleHoldMs) {
+      if (centering_only_requested) {
+        requestIdle();
+        mode = Mode::kDisarmed;
+        guarded_swing_trial = false;
+        centering_only_requested = false;
+        event("INFO", "CENTERED",
+              "arm and pendulum settled at the saved reference; motor idle");
+        return;
+      }
+      if (pivot_sweep_requested) {
+        if (!switchODriveToTorqueControl()) {
+          enterFault(odrive_arm_failure[0] == '\0'
+                         ? "ODrive refused resonant-sweep torque handoff"
+                         : odrive_arm_failure,
+                     FaultReferencePolicy::kInvalidate);
+          return;
+        }
+        mode = Mode::kPivotSweep;
+        run_started_ms = now_ms;
+        event("WARN", "SWING_PHASE",
+              "pendulum settled; resonant torque sweep started");
+        return;
+      }
       if (!switchODriveToTorqueControl()) {
         enterFault(odrive_arm_failure[0] == '\0'
                        ? "ODrive refused torque-mode handoff"
@@ -733,8 +776,50 @@ void runControlTick() {
       event("WARN", "SWING_PHASE", "pendulum settled; energy swing started");
     }
     return;
-  } else {
+  } else if (mode == Mode::kPivotSweep) {
     if (guarded_swing_trial &&
+        now_ms - run_started_ms > config::kSwingTuningMaximumRunMs) {
+      enterFault("pivot-sweep tuning time limit reached");
+      return;
+    }
+    if (std::fabs(state.pendulum_angle_rad) < config::kCatchAngleRad &&
+        std::fabs(state.pendulum_velocity_rad_s) <
+            config::kCatchPendulumVelocityRadS &&
+        std::fabs(state.arm_velocity_rad_s) <
+            config::kCatchArmVelocityRadS) {
+      mode = Mode::kBalance;
+      event("INFO", "MODE", "balance catch from pivot sweep");
+    }
+    if (mode == Mode::kPivotSweep) {
+      const float approach_scale = furuta::uprightApproachScale(
+          state.pendulum_angle_rad, config::kCatchAngleRad,
+          config::kPivotSweepApproachFullDriveAngleRad);
+      const float elapsed_s = (now_ms - run_started_ms) * 1.0e-3F;
+      const float startup_scale = furuta::clamp(
+          elapsed_s / config::kPivotSweepRampS, 0.0F, 1.0F);
+      requested_torque = approach_scale * startup_scale *
+          furuta::resonantPivotTarget(
+              elapsed_s, config::kPivotSweepTorqueAmplitudeNm,
+              config::kPivotSweepPeriodS);
+      requested_torque -=
+          (config::kPivotSweepArmDampingNmPerRadS +
+           (1.0F - approach_scale) *
+               config::kPivotSweepApproachDampingNmPerRadS) *
+              state.arm_velocity_rad_s +
+          config::kPivotSweepArmCenteringNmPerRad * state.arm_angle_rad;
+      requested_torque += furuta::armSpeedBrakeTorque(
+          state.arm_velocity_rad_s, config::kSwingArmSpeedGuardStartRadS,
+          config::kSwingArmSpeedBrakeGainNmPerRadS);
+      requested_torque = furuta::clamp(
+          requested_torque, -config::kSwingTuningTorqueLimitNm,
+          config::kSwingTuningTorqueLimitNm);
+    }
+  } else {
+    // A swing attempt remains bounded, but a verified upright catch may stay
+    // in balance as long as the focused web control continues its keepalive.
+    // Releasing the toggle, losing focus, USB loss, every mechanical limit,
+    // and all sensor/drive faults still immediately idle the motor.
+    if (guarded_swing_trial && mode != Mode::kBalance &&
         now_ms - run_started_ms > config::kSwingTuningMaximumRunMs) {
       enterFault("swing-up tuning time limit reached");
       return;
@@ -742,7 +827,9 @@ void runControlTick() {
     if (mode == Mode::kSwingUp &&
         std::fabs(state.pendulum_angle_rad) < config::kCatchAngleRad &&
         std::fabs(state.pendulum_velocity_rad_s) <
-            config::kCatchPendulumVelocityRadS) {
+            config::kCatchPendulumVelocityRadS &&
+        std::fabs(state.arm_velocity_rad_s) <
+            config::kCatchArmVelocityRadS) {
       mode = Mode::kBalance;
       event("INFO", "MODE", "balance catch");
     } else if (mode == Mode::kBalance &&
@@ -764,6 +851,9 @@ void runControlTick() {
             swing_settings.arm_damping, swing_settings.arm_centering,
             config::kSwingTravelGuardStartRad,
             config::kSwingTravelGuardFullRad,
+            config::kSwingArmSpeedGuardStartRadS,
+            config::kSwingArmSpeedGuardFullRadS,
+            config::kSwingArmSpeedBrakeGainNmPerRadS,
             config::kSwingApproachReserveJPerRadS,
             config::kSwingMaximumApproachReserveJ);
       }
@@ -1216,6 +1306,8 @@ void disarm(const bool acknowledge_fault) {
   }
   mode = Mode::kDisarmed;
   guarded_swing_trial = false;
+  pivot_sweep_requested = false;
+  centering_only_requested = false;
   swing_phase_started_ms = 0U;
   swing_settle_ready_ms = 0U;
   last_position_watchdog_feed_ms = 0U;
@@ -1255,6 +1347,51 @@ void zeroSystem() {
   settling_arm_velocity = 0.0F;
   zero_valid = true;
   event("INFO", "ZEROED", "reference saved; pendulum must have been hanging down");
+}
+
+void restoreReference(const float arm_error_rad, const char* confirmation) {
+  if (mode != Mode::kDisarmed && mode != Mode::kTest) {
+    event("WARN", "REFUSED", "reference restore is allowed only while motor is disabled");
+    return;
+  }
+  if (zero_valid) {
+    event("WARN", "REFUSED", "reference is already valid; use zero only at physical center");
+    return;
+  }
+  if (confirmation == nullptr || std::strcmp(confirmation, "CONFIRM") != 0 ||
+      !std::isfinite(arm_error_rad) ||
+      std::fabs(arm_error_rad) > config::kArmAngleLimitRad) {
+    event("WARN", "REFUSED", "restore needs a finite in-limit arm error and CONFIRM");
+    return;
+  }
+  if (!encoder_healthy || !odrive_online ||
+      std::fabs(state.arm_velocity_rad_s) > config::kZeroMaximumArmRateRadS ||
+      std::fabs(state.pendulum_velocity_rad_s) >
+          config::kZeroMaximumPendulumRateRadS) {
+    event("WARN", "REFUSED", "encoder, ODrive, and both link rates must be healthy and still");
+    return;
+  }
+
+  // Preserve a known center across a Teensy restart after a recoverable,
+  // observed transport fault. The supplied arm error is the last trustworthy
+  // relative angle (current arm minus saved center); setting the reference
+  // this way does not claim the current arm position is center.
+  const float arm_scale =
+      config::kMotorTurnsToArmRadians * config::kMotorDirection;
+  arm_zero_turns = arm_position_turns - arm_error_rad / arm_scale;
+  pendulum_down_count = pendulum_count;  // Caller verified the pendulum hangs down.
+  last_pendulum_angle = -furuta::kPi;
+  pendulum_velocity = 0.0F;
+  settling_pendulum_velocity = 0.0F;
+  last_valid_encoder_sample_us = micros();
+  pendulum_rate_initialized = true;
+  consecutive_encoder_errors = 0U;
+  consecutive_pendulum_step_outliers = 0U;
+  raw_pendulum_overspeed = false;
+  settling_arm_velocity = 0.0F;
+  zero_valid = true;
+  event("INFO", "REFERENCE_RESTORED",
+        "prior center reconstructed; automatic centering may now be used");
 }
 
 void clearODriveErrors() {
@@ -1328,6 +1465,18 @@ void executeCommand() {
     if (mode == Mode::kTest) disarm(false);
   } else if (std::strcmp(verb, "zero") == 0) {
     zeroSystem();
+  } else if (std::strcmp(verb, "restore_reference") == 0) {
+    char* arm_error_text = strtok_r(nullptr, " ", &save);
+    char* confirmation = strtok_r(nullptr, " ", &save);
+    char* end = nullptr;
+    const float arm_error = arm_error_text == nullptr
+                                ? NAN
+                                : std::strtof(arm_error_text, &end);
+    if (arm_error_text == nullptr || end == arm_error_text || *end != '\0') {
+      event("WARN", "REFUSED", "restore needs an arm error in radians");
+    } else {
+      restoreReference(arm_error, confirmation);
+    }
   } else if (std::strcmp(verb, "gains") == 0) {
     if (mode != Mode::kDisarmed && mode != Mode::kTest) {
       event("WARN", "REFUSED", "change gains only while motor is disabled");
@@ -1418,7 +1567,13 @@ void executeCommand() {
       tuning_started_ms = millis();
       event("WARN", "TUNING", "low-torque Space dead-man tuning active");
     }
-  } else if (std::strcmp(verb, "swing_start") == 0) {
+  } else if (std::strcmp(verb, "swing_start") == 0 ||
+             std::strcmp(verb, "pivot_start") == 0 ||
+             std::strcmp(verb, "center_start") == 0) {
+    const bool requested_pivot_sweep =
+        std::strcmp(verb, "pivot_start") == 0;
+    const bool requested_center_only =
+        std::strcmp(verb, "center_start") == 0;
     const char* confirmation = strtok_r(nullptr, " ", &save);
     const float down_error =
         furuta::downAngleError(state.pendulum_angle_rad);
@@ -1438,7 +1593,8 @@ void executeCommand() {
                std::fabs(state.pendulum_velocity_rad_s) >
                    config::kSwingPrepositionStartPendulumRateRadS ||
                std::fabs(state.arm_angle_rad) >
-                   config::kSwingPrepositionStartArmAngleRad ||
+                   (requested_center_only ? config::kArmAngleLimitRad
+                                          : config::kSwingPrepositionStartArmAngleRad) ||
                std::fabs(state.arm_velocity_rad_s) >
                    config::kSwingPrepositionStartArmRateRadS) {
       event("WARN", "REFUSED", "hold arm and hanging pendulum inside safe start envelope");
@@ -1447,11 +1603,19 @@ void executeCommand() {
                      ? "ODrive refused guarded swing-up request"
                      : odrive_arm_failure);
     } else {
-      guarded_swing_trial = true;
+      guarded_swing_trial = !requested_center_only;
+      pivot_sweep_requested = requested_pivot_sweep;
+      centering_only_requested = requested_center_only;
       mode = Mode::kSwingCentering;
       swing_phase_started_ms = millis();
       swing_settle_ready_ms = 0U;
-      event("WARN", "SWING_TUNING", "guarded trial active; slowly centering arm");
+      event(requested_center_only ? "INFO" : "WARN",
+            requested_center_only ? "CENTERING" : "SWING_TUNING",
+            requested_center_only
+                ? "guarded automatic centering and settling active"
+                : (requested_pivot_sweep
+                       ? "guarded pivot sweep active; slowly centering arm"
+                       : "guarded energy swing active; slowly centering arm"));
     }
   } else if (std::strcmp(verb, "arm") == 0) {
     const char* confirmation = strtok_r(nullptr, " ", &save);
@@ -1473,6 +1637,8 @@ void executeCommand() {
                      : odrive_arm_failure);
     } else {
       guarded_swing_trial = false;
+      pivot_sweep_requested = false;
+      centering_only_requested = false;
       mode = Mode::kSwingCentering;
       swing_phase_started_ms = millis();
       swing_settle_ready_ms = 0U;
@@ -1481,7 +1647,7 @@ void executeCommand() {
   } else if (std::strcmp(verb, "status") == 0) {
     last_telemetry_ms = 0;
   } else if (std::strcmp(verb, "help") == 0) {
-    event("INFO", "HELP", "zero | odrive_clear | gains a p av pv | swing_settings energy damping centering kick torque-limit | tune_start CONFIRM | swing_start CONFIRM | arm CONFIRM | disarm | status");
+    event("INFO", "HELP", "zero | odrive_clear | gains a p av pv | swing_settings energy damping centering kick torque-limit | tune_start CONFIRM | swing_start CONFIRM | pivot_start CONFIRM | arm CONFIRM | disarm | status");
   } else {
     event("WARN", "UNKNOWN", original);
   }
