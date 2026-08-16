@@ -20,13 +20,18 @@ import os
 import select
 import signal
 import sys
-import termios
 import time
-import tty
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, TextIO
+
+try:
+    import termios
+    import tty
+except ImportError:  # Serial capture is POSIX-only; CSV analysis is portable.
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 
 BAUD_RATE = 115200
@@ -211,6 +216,11 @@ class PosixSerial:
         self._old_attributes: list[object] | None = None
 
     def __enter__(self) -> "PosixSerial":
+        if termios is None or tty is None:
+            raise TunerError(
+                "direct serial capture requires Linux or macOS; "
+                "CSV analysis is available on this platform"
+            )
         try:
             self.fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError as exc:
@@ -235,7 +245,7 @@ class PosixSerial:
         if self._old_attributes is not None:
             try:
                 termios.tcsetattr(self.fd, termios.TCSANOW, self._old_attributes)
-            except termios.error:
+            except Exception:
                 pass
         os.close(self.fd)
         self.fd = None
