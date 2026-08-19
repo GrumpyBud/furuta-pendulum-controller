@@ -113,10 +113,3 @@ inertia estimate are in [`CAD_MASS_PROPERTIES.md`](CAD_MASS_PROPERTIES.md).
 
 These values describe my current mechanism and should not be copied to a
 different build without re-measuring it.
-
-## Safety
-
-A Furuta pendulum can move abruptly and regenerate energy. Use a physical guard,
-mechanical travel stops, conservative drive limits, and a hard-wired way to
-remove motor power. The browser dead man and software watchdogs are extra layers;
-they are not emergency stops.
